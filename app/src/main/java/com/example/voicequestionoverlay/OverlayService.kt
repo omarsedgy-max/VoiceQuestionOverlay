@@ -38,7 +38,7 @@ class OverlayService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     // ضع مفتاح Gemini API هنا أو مرره أثناء البناء
-    private val geminiApiKey = "PUT_YOUR_GEMINI_API_KEY_HERE"
+    private val geminiApiKey = "AQ.Ab8RN6JSif37m-mQ0YDh1f29oL3LlnPkw0EOsLedNPzSDdmgbA"
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -69,7 +69,6 @@ class OverlayService : Service() {
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             layoutFlag,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.BOTTOM
