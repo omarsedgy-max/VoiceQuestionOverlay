@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">VoiceQuestionOverlay</string>
+    <string name="accessibility_service_description">قراءة نصوص أسئلة الاختيار من متعدد من الشاشة لإرسالها إلى Gemini.</string>
+</resources>
