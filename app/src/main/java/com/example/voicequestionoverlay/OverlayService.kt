@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -38,75 +39,118 @@ class OverlayService : Service() {
     private val httpClient = OkHttpClient()
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    // ضع مفتاح Gemini API هنا قبل الحفظ
+    // ضع مفتاح Gemini API هنا
     private val geminiApiKey = "AQ.Ab8RN6JSif37m-mQ0YDh1f29oL3LlnPkw0EOsLedNPzSDdmgbA"
+
+    companion object {
+        @Volatile
+        var instance: OverlayService? = null
+
+        fun sendScreenTextToGemini(screenText: String) {
+            val service = instance ?: return
+            service.mainHandler.post {
+                val cleaned = screenText.trim()
+                if (cleaned.isBlank()) {
+                    service.updateAnswerText("لم يتم العثور على نص واضح في الشاشة")
+                    return@post
+                }
+                val shortQuestion = cleaned.take(2500)
+                service.updateAnswerText("جاري تحليل سؤال الشاشة...")
+                service.askGemini(shortQuestion)
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+            stopSelf()
+            return
+        }
+
         showOverlayBar()
-        setupSpeechRecognizer()
+
+        try {
+            setupSpeechRecognizer()
+        } catch (_: Exception) {
+            // لا نوقف الخدمة إذا فشل التعرف الصوتي على الجهاز
+        }
     }
 
     private fun showOverlayBar() {
-        val inflater = LayoutInflater.from(this)
-        val view = inflater.inflate(R.layout.overlay_bar, null)
-        overlayView = view
-
-        tvAnswer = view.findViewById(R.id.tvAnswer)
-        val btnListen = view.findViewById<Button>(R.id.btnListen)
-        val btnClose = view.findViewById<Button>(R.id.btnClose)
-
-        val layoutFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        } else {
-            @Suppress("DEPRECATION")
-            WindowManager.LayoutParams.TYPE_PHONE
-        }
-
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            layoutFlag
-        ).apply {
-            format = PixelFormat.TRANSLUCENT
-            gravity = Gravity.BOTTOM
-            y = 24
-        }
-
-        btnListen.setOnClickListener {
-            startListening()
-        }
-
-        btnClose.setOnClickListener {
-            stopSelf()
-        }
-
         try {
+            val inflater = LayoutInflater.from(this)
+            val view = inflater.inflate(R.layout.overlay_bar, null)
+            overlayView = view
+
+            tvAnswer = view.findViewById(R.id.tvAnswer)
+            val btnListen = view.findViewById<Button>(R.id.btnListen)
+            val btnClose = view.findViewById<Button>(R.id.btnClose)
+
+            // زر الاستماع يقرأ الشاشة أولاً إذا كانت خدمة قراءة الشاشة مفعلة، وإلا يستخدم الصوت
+            btnListen.text = "اقرأ / اسمع"
+
+            val layoutFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_PHONE
+            }
+
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                layoutFlag
+            ).apply {
+                format = PixelFormat.TRANSLUCENT
+                gravity = Gravity.BOTTOM
+                y = 24
+            }
+
+            btnListen.setOnClickListener {
+                val screenService = ScreenReaderService.instance
+                if (screenService != null) {
+                    val text = screenService.captureCurrentScreenText()
+                    if (!text.isNullOrBlank()) {
+                        updateAnswerText("جاري إرسال السؤال للشاشة إلى Gemini...")
+                        askGemini(text.take(2500))
+                        return@setOnClickListener
+                    }
+                }
+                startListeningSafe()
+            }
+
+            btnClose.setOnClickListener {
+                stopSelf()
+            }
+
             windowManager.addView(view, params)
-        } catch (_: Exception) {
-            stopSelf()
+            updateAnswerText("الشريط جاهز — افتح السؤال واضغط (اقرأ / اسمع)")
+        } catch (e: Exception) {
+            mainHandler.post {
+                tvAnswer?.text = "خطأ في إظهار الشريط: ${e.message ?: "غير معروف"}"
+            }
         }
     }
 
     private fun setupSpeechRecognizer() {
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            updateAnswerText("التعرف على الصوت غير متاح على هذا الجهاز")
             return
         }
 
         speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
         speechRecognizer?.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
-                updateAnswerText("جاري الاستماع... انطق السؤال")
+                updateAnswerText("جاري الاستماع...")
             }
 
             override fun onBeginningOfSpeech() {}
-
             override fun onRmsChanged(rmsdB: Float) {}
-
             override fun onBufferReceived(buffer: ByteArray?) {}
 
             override fun onEndOfSpeech() {
@@ -114,57 +158,37 @@ class OverlayService : Service() {
             }
 
             override fun onError(error: Int) {
-                val msg = when (error) {
-                    SpeechRecognizer.ERROR_AUDIO -> "مشكلة في التقاط الصوت"
-                    SpeechRecognizer.ERROR_CLIENT -> "خطأ في مشغل الصوت بالهاتف"
-                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "يلزم منح صلاحية الميكروفون"
-                    SpeechRecognizer.ERROR_NETWORK,
-                    SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "تحقق من اتصال الإنترنت"
-                    SpeechRecognizer.ERROR_NO_MATCH -> "لم يتم التقاط كلام واضح، اضغط (اسمع)"
-                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "التعرف الصوتي مشغول، حاول ثانية"
-                    SpeechRecognizer.ERROR_SERVER -> "خطأ من خدمة التعرف الصوتي"
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "لم يُسمع صوت، اضغط (اسمع)"
-                    else -> "تعذر التعرف على الصوت (كود $error)"
-                }
-                updateAnswerText(msg)
+                updateAnswerText("تعذر التقاط الصوت (كود $error) — فعّل قراءة الشاشة للـ MCQ")
             }
 
             override fun onResults(results: Bundle?) {
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val spokenText = matches?.firstOrNull()
                 if (!spokenText.isNullOrBlank()) {
-                    updateAnswerText("السؤال: $spokenText\nجاري جلب الإجابة...")
+                    updateAnswerText("جاري جلب الإجابة...")
                     askGemini(spokenText)
-                } else {
-                    updateAnswerText("لم يظهر نص واضح، حاول مرة أخرى")
                 }
             }
 
-            override fun onPartialResults(partialResults: Bundle?) {
-                val partial = partialResults
-                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull()
-                if (!partial.isNullOrBlank()) {
-                    updateAnswerText("يُسمع الآن: $partial")
-                }
-            }
-
+            override fun onPartialResults(partialResults: Bundle?) {}
             override fun onEvent(eventType: Int, params: Bundle?) {}
         })
     }
 
-    private fun startListening() {
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-        }
+    private fun startListeningSafe() {
         try {
+            if (speechRecognizer == null) {
+                setupSpeechRecognizer()
+            }
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            }
             speechRecognizer?.cancel()
             speechRecognizer?.startListening(intent)
         } catch (_: Exception) {
-            updateAnswerText("تعذر بدء الاستماع الآن")
+            updateAnswerText("الميكروفون غير متاح حالياً — فعّل خدمة قراءة الشاشة")
         }
     }
 
@@ -178,8 +202,8 @@ class OverlayService : Service() {
             أنت مساعد سريع لأسئلة الاختيار من متعدد (MCQ).
             أجب بأقصى سرعة وإيجاز:
             - اكتب الخيار الصحيح وحرفه أولاً في سطر واحد مباشر.
-            - أضف سطراً قصيراً جداً (حد أقصى 12 كلمة) يوضح السبب.
-            السؤال:
+            - أضف سطراً قصيراً جداً (حد أقصى 10 كلمات) يوضح السبب.
+            النص المستخرج:
             $question
         """.trimIndent()
 
@@ -256,7 +280,13 @@ class OverlayService : Service() {
     }
 
     override fun onDestroy() {
-        speechRecognizer?.destroy()
+        if (instance === this) {
+            instance = null
+        }
+        try {
+            speechRecognizer?.destroy()
+        } catch (_: Exception) {
+        }
         speechRecognizer = null
         overlayView?.let {
             try {
@@ -269,4 +299,3 @@ class OverlayService : Service() {
         super.onDestroy()
     }
 }
-
